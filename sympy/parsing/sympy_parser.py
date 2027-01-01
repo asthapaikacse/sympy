@@ -16,7 +16,8 @@ from functools import reduce
 from itertools import pairwise
 from sympy.assumptions.ask import AssumptionKeys
 from sympy.core.basic import Basic
-from sympy.core import Symbol
+from sympy.core import Integer, Symbol
+from sympy.core.parameters import global_parameters
 from sympy.core.function import Function
 from sympy.utilities.misc import func_name
 from sympy.functions.elementary.miscellaneous import Max, Min
@@ -911,10 +912,110 @@ def eval_expr(code, local_dict: DICT, global_dict: DICT):
     return expr
 
 
+def _bounded_integer_power(base: int, exponent: int,
+                           max_bits: int) -> int:
+    """Evaluate an integer power within a specified bit limit."""
+    if exponent == 0:
+        return 1
+
+    if base == 0:
+        return 0
+
+    if base == 1:
+        return 1
+
+    if base == -1:
+        return -1 if exponent % 2 else 1
+
+    negative = base < 0 and exponent % 2 == 1
+    base = abs(base)
+
+    k = base.bit_length()
+
+    if exponent * (k - 1) + 1 > max_bits:
+        raise ValueError("Integer power exceeds bit limit")
+
+    # The upper bound proves that ordinary evaluation is safe.
+    if exponent * k <= max_bits:
+        result = base ** exponent
+        return -result if negative else result
+
+    limit = (1 << max_bits) - 1
+    result = 1
+
+    def checked_multiply(a, b):
+        if a > limit // b:
+            raise ValueError("Integer power exceeds bit limit")
+        return a * b
+
+    while exponent:
+        if exponent & 1:
+            result = checked_multiply(result, base)
+
+        exponent >>= 1
+
+        if exponent:
+            base = checked_multiply(base, base)
+
+    return -result if negative else result
+
+
+def _checked_power(base, exponent, max_bits):
+    """Check integer exponentiation while preserving other powers."""
+    if not global_parameters.evaluate:
+        return base ** exponent
+
+    integer_types = (
+        int, Integer, type(Integer(0)),
+        type(Integer(1)), type(Integer(-1)),
+    )
+
+    if (type(base) in integer_types
+            and type(exponent) in integer_types
+            and exponent >= 0):
+
+        result = _bounded_integer_power(
+            int(base), int(exponent), max_bits
+        )
+
+        if type(base) is int and type(exponent) is int:
+            return result
+
+        return Integer(result)
+
+    return base ** exponent
+
+
+class _BoundedPowerTransformer(ast.NodeTransformer):
+    """Replace exponentiation operators with checked calls."""
+
+    def __init__(self, helper_name):
+        self.helper_name = helper_name
+
+    def visit_BinOp(self, node):
+        node = self.generic_visit(node)
+
+        if isinstance(node.op, ast.Pow):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(
+                        id=self.helper_name,
+                        ctx=ast.Load(),
+                    ),
+                    args=[node.left, node.right],
+                    keywords=[],
+                ),
+                node,
+            )
+
+        return node
+
+
 def parse_expr(s: str, local_dict: DICT | None = None,
                transformations: tuple[TRANS, ...] | str \
                    = standard_transformations,
-               global_dict: DICT | None = None, evaluate=True):
+               global_dict: DICT | None = None, evaluate=True,
+               *, max_power_bits: int | None = None):
     """Converts the string ``s`` to a SymPy expression, in ``local_dict``.
 
     .. warning::
@@ -947,6 +1048,15 @@ def parse_expr(s: str, local_dict: DICT | None = None,
         When False, the order of the arguments will remain as they were in the
         string and automatic simplification that would normally occur is
         suppressed. (see examples)
+
+    max_power_bits : int or None, optional
+        Maximum bit length of a nonnegative integer power
+        evaluated through the exponentiation operator ``**``.
+        If exceeded, a ValueError is raised before constructing
+        the oversized result. The default, None, disables the limit.
+
+        This option requires evaluate=True. It does not limit
+        arbitrary computations or make parsing untrusted input safe.
 
     Examples
     ========
@@ -1043,6 +1153,15 @@ def parse_expr(s: str, local_dict: DICT | None = None,
     implicit_multiplication_application
 
     """
+    if max_power_bits is not None:
+        if type(max_power_bits) is not int:
+            raise TypeError("max_power_bits must be an integer")
+
+        if max_power_bits < 1:
+            raise ValueError("max_power_bits must be positive")
+
+        if not evaluate:
+            raise ValueError("max_power_bits requires evaluate=True")
 
     if local_dict is None:
         local_dict = {}
@@ -1078,11 +1197,44 @@ def parse_expr(s: str, local_dict: DICT | None = None,
 
     code = stringify_expr(s, local_dict, global_dict, _transformations)
 
-    if not evaluate:
-        code = compile(evaluateFalse(code), '<string>', 'eval') # type: ignore
+    eval_globals = global_dict
 
     try:
-        rv = eval_expr(code, local_dict, global_dict)
+        if not evaluate:
+            code = compile(evaluateFalse(code), '<string>', 'eval')
+
+        elif max_power_bits is not None:
+            tree = ast.parse(code.strip(), mode='eval')
+
+            used_names = {
+                node.id for node in ast.walk(tree)
+                if isinstance(node, ast.Name)
+            }
+            used_names.update(
+                node.arg for node in ast.walk(tree)
+                if isinstance(node, ast.arg)
+            )
+
+            helper_name = '_sympy_checked_power'
+
+            while (helper_name in local_dict
+                   or helper_name in global_dict
+                   or helper_name in used_names):
+                helper_name += '_'
+
+            tree = _BoundedPowerTransformer(helper_name).visit(tree)
+            tree = ast.fix_missing_locations(tree)
+
+            code = compile(tree, '<string>', 'eval')
+
+            eval_globals = global_dict.copy()
+
+            eval_globals[helper_name] = (
+                lambda base, exponent:
+                _checked_power(base, exponent, max_power_bits)
+            )
+
+        rv = eval_expr(code, local_dict, eval_globals)
         # restore neutral definitions for names
         for i in local_dict.pop(null, ()):
             local_dict[i] = null

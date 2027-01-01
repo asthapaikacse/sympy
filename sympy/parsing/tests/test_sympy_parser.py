@@ -452,3 +452,97 @@ def test_evaluate_false_literal_fractions():
     # issue 24112
     assert str(parse_expr('-sqrt(7)/2 + 1/3 - 1/2', evaluate=False)) == (
         '-sqrt(7)/2 - 1/2 + 1/3')
+
+
+def test_max_power_bits():
+    assert parse_expr("2**10", max_power_bits=11) == 1024
+    assert parse_expr("3**5", max_power_bits=8) == 243
+
+    raises(ValueError, lambda: parse_expr(
+        "2**10", max_power_bits=10))
+
+    raises(ValueError, lambda: parse_expr(
+        "3**5", max_power_bits=7))
+
+    # Regression test for issue #32196
+    raises(ValueError, lambda: parse_expr(
+        "9**9**9", max_power_bits=1024))
+
+    assert parse_expr("2**3**2", max_power_bits=10) == 512
+
+    raises(ValueError, lambda: parse_expr(
+        "2**3**2", max_power_bits=9))
+
+
+def test_max_power_bits_special_cases():
+    assert parse_expr("0**5", max_power_bits=1) == 0
+    assert parse_expr("0**0", max_power_bits=1) == 1
+    assert parse_expr("1**1000", max_power_bits=1) == 1
+    assert parse_expr("(-1)**1001", max_power_bits=1) == -1
+    assert parse_expr("(-2)**5", max_power_bits=6) == -32
+
+    raises(ValueError, lambda: parse_expr(
+        "(-2)**5", max_power_bits=5))
+
+
+def test_max_power_bits_compatibility():
+    expressions = [
+        "x**2",
+        "x**2 + 2**3",
+        "2**(-3)",
+        "2**0.5",
+        "sin(x)**2",
+        "(x + 1)**2",
+        "2 + 3",
+        "1/2",
+    ]
+
+    for expr in expressions:
+        assert parse_expr(
+            expr, max_power_bits=100) == parse_expr(expr)
+
+    assert parse_expr("2**100") == 2**100
+    assert parse_expr("2**100", max_power_bits=None) == 2**100
+
+
+def test_max_power_bits_invalid_arguments():
+    for limit in (0, -1, -100):
+        raises(ValueError, lambda: parse_expr(
+            "2**3", max_power_bits=limit))
+
+    for limit in (1.5, "100", True):
+        raises(TypeError, lambda: parse_expr(
+            "2**3", max_power_bits=limit))
+
+    raises(ValueError, lambda: parse_expr(
+        "2**3", evaluate=False, max_power_bits=100))
+
+
+def test_max_power_bits_namespace():
+    global_dict = {"Integer": Integer}
+    original_names = set(global_dict)
+
+    assert parse_expr(
+        "2**3", global_dict=global_dict,
+        max_power_bits=10) == 8
+
+    assert set(global_dict) - {"__builtins__"} == original_names
+
+    raises(ValueError, lambda: parse_expr(
+        "2**10", global_dict=global_dict,
+        max_power_bits=5))
+
+    assert set(global_dict) - {"__builtins__"} == original_names
+
+
+def test_max_power_bits_deferred_evaluation():
+    f = parse_expr(
+        "lambda x: x**2",
+        transformations=(),
+        max_power_bits=10,
+    )
+
+    assert f(5) == 25
+    assert f(31) == 961
+
+    raises(ValueError, lambda: f(32))
